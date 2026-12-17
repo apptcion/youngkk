@@ -1,49 +1,154 @@
+"""Semantic keyword grouping worker for the Node server."""
+from __future__ import annotations
 
 import json
+import re
 import sys
+import traceback
+import unicodedata
+
+MODEL_NAME = "BM-K/KoSimCSE-roberta-multitask"
+_model = None
+_tokenizer = None
 
 
-def extract_representative_words(words: list[str]) -> list[str]:
-    if not isinstance(words, list) or not all(isinstance(word, str) for word in words):
+def _get_model():
+    global _model, _tokenizer
+    if _model is None:
+        from transformers import AutoModel, AutoTokenizer
+
+        try:
+            _tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, local_files_only=True)
+            _model = AutoModel.from_pretrained(MODEL_NAME, local_files_only=True)
+        except OSError:
+            _tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+            _model = AutoModel.from_pretrained(MODEL_NAME)
+        _model.eval()
+
+    return _model, _tokenizer
+
+
+def _key(word: str) -> str:
+    normalized = unicodedata.normalize("NFKC", word).strip().casefold()
+    return re.sub(r"[\W_]+", "", normalized, flags=re.UNICODE)
+
+
+def cluster_words(values: list[str]) -> dict:
+    """Return HDBSCAN clusters, a central representative for each, and noise."""
+    if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
         raise ValueError("words must be an array of strings")
 
-    words = list(dict.fromkeys(word.strip() for word in words if word.strip()))
+    words: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        display = unicodedata.normalize("NFC", value).strip()
+        key = _key(display)
+        if key and key not in seen:
+            words.append(display)
+            seen.add(key)
+
     if len(words) < 2:
-        return []
+        return {"clusters": [], "representativeWords": [], "noiseWords": words}
 
     import hdbscan
     import numpy as np
-    from sentence_transformers import SentenceTransformer
 
-    model = SentenceTransformer("BM-K/KoSimCSE-roberta-multitask")
-    vectors = model.encode(words, normalize_embeddings=True)
+    model, tokenizer = _get_model()
+    import torch
+
+    batches = []
+    for start in range(0, len(words), 32):
+        features = tokenizer(
+            words[start:start + 32],
+            padding=True,
+            truncation=True,
+            return_tensors="pt",
+        )
+        with torch.inference_mode():
+            token_embeddings = model(**features).last_hidden_state
+            mask = features["attention_mask"].unsqueeze(-1)
+            embeddings = (token_embeddings * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+            embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=1)
+        batches.append(embeddings.cpu().numpy())
+    vectors = np.vstack(batches)
     labels = hdbscan.HDBSCAN(
         min_cluster_size=2,
         min_samples=1,
-        metric="euclidean"
+        metric="euclidean",
     ).fit_predict(vectors)
 
-    clusters = {}
-    for index, label in enumerate(labels):
-        if label != -1:
-            clusters.setdefault(label, []).append(index)
-
-    representative_words = []
-    for indices in clusters.values():
+    clusters = []
+    for label in sorted(int(value) for value in set(labels) if value >= 0):
+        indices = np.flatnonzero(labels == label)
         cluster_vectors = vectors[indices]
         center = np.mean(cluster_vectors, axis=0)
-        similarities = cluster_vectors @ center / (
-            np.linalg.norm(cluster_vectors, axis=1) * np.linalg.norm(center)
-        )
-        representative_words.append(words[indices[int(np.argmax(similarities))]])
+        center_norm = np.linalg.norm(center)
+        if center_norm == 0:
+            representative_index = int(indices[0])
+        else:
+            similarities = cluster_vectors @ center / (
+                np.linalg.norm(cluster_vectors, axis=1) * center_norm
+            )
+            representative_index = int(indices[int(np.argmax(similarities))])
+        clusters.append({
+            "id": label,
+            "representative": words[representative_index],
+            "terms": [words[int(index)] for index in indices],
+        })
 
-    return representative_words
+    noise_words = [words[index] for index, label in enumerate(labels) if label == -1]
+    return {
+        "clusters": clusters,
+        "representativeWords": [cluster["representative"] for cluster in clusters],
+        "noiseWords": noise_words,
+    }
+
+
+def extract_representative_words(words: list[str]) -> list[str]:
+    return cluster_words(words)["representativeWords"]
+
+
+def _write_worker_response(request: dict) -> None:
+    request_id = request.get("id")
+    try:
+        result = extract_representative_words(request.get("words"))
+        response = {"id": request_id, "result": result}
+    except Exception as error:  # Keep the worker alive for the next request.
+        traceback.print_exc(file=sys.stderr)
+        response = {"id": request_id, "error": f"{type(error).__name__}: {error}"}
+    print(json.dumps(response, ensure_ascii=False), flush=True)
+
+
+def serve() -> None:
+    """Support one-shot JSON input and persistent id-tagged JSON lines."""
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    first_line = sys.stdin.readline()
+    if not first_line:
+        return
+    first_request = json.loads(first_line)
+    if "id" not in first_request:
+        print(json.dumps(
+            extract_representative_words(first_request.get("words")),
+            ensure_ascii=False,
+        ))
+        return
+
+    _write_worker_response(first_request)
+    for line in sys.stdin:
+        try:
+            _write_worker_response(json.loads(line))
+        except Exception as error:
+            traceback.print_exc(file=sys.stderr)
+            print(json.dumps({"id": None, "error": str(error)}), flush=True)
 
 
 if __name__ == "__main__":
     try:
-        request = json.load(sys.stdin)
-        print(json.dumps(extract_representative_words(request.get("words")), ensure_ascii=False))
+        serve()
     except Exception as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(1)
