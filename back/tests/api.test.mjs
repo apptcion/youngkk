@@ -53,17 +53,50 @@ test("GET /api/news rejects invalid limits", async () => {
 });
 
 test("GET /todayQuestion combines ranking providers alongside the news API", async () => {
+  let modelInput;
   const providers = {
     getYoutubeRankings: async () => ["youtube-tag"],
-    getNamuRankings: async () => ["namu-keyword"]
+    getNamuRankings: async () => ["namu-keyword"],
+    getRepresentativeWords: async (words) => {
+      modelInput = words;
+      return ["representative-word"];
+    },
+    getKeywordGroups: async () => [{ term: "legacy-group" }]
   };
   await withServer(sampleDb(), async (base) => {
     const rankingResponse = await fetch(`${base}/todayQuestion`);
     assert.equal(rankingResponse.status, 200);
     assert.deepEqual(await rankingResponse.json(), {
-      youtubeTags: ["youtube-tag"], namuTags: ["namu-keyword"]
+      youtubeTags: ["youtube-tag"],
+      namuTags: ["namu-keyword"],
+      representativeWords: ["representative-word"]
+    });
+    assert.deepEqual(modelInput, ["youtube-tag", "namu-keyword"]);
+
+    const groupedResponse = await fetch(`${base}/todayQuestion?grouped=1`);
+    assert.deepEqual(await groupedResponse.json(), {
+      youtubeTags: ["youtube-tag"],
+      namuTags: ["namu-keyword"],
+      representativeWords: ["representative-word"],
+      keywordGroups: [{ term: "legacy-group" }]
     });
     assert.equal((await fetch(`${base}/api/news`)).status, 200);
+  }, providers);
+});
+
+test("GET /todayQuestion runs the model worker with a single combined word", async () => {
+  const providers = {
+    getYoutubeRankings: async () => ["youtube-tag"],
+    getNamuRankings: async () => []
+  };
+  await withServer(sampleDb(), async (base) => {
+    const response = await fetch(`${base}/todayQuestion`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      youtubeTags: ["youtube-tag"],
+      namuTags: [],
+      representativeWords: []
+    });
   }, providers);
 });
 

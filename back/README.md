@@ -62,6 +62,7 @@ npm start
 - `SBS_DB_PATH` (기본 `data/sbs-trend.db`)
 - `REFRESH_TOKEN`: `/api/refresh` 보호 토큰 (설정 시 `Authorization: Bearer ...` 필요)
 - `YOUTUBE_API_KEY`: `/todayQuestion`의 YouTube 랭킹 조회에 사용합니다. 실행 환경이나 `back/.env`에 설정할 수 있습니다.
+- `/todayQuestion`의 대표 단어 추출은 `fasttext/model.py`의 KoSimCSE/HDBSCAN 모델을 사용합니다. 모델 파일은 최초 실행 시 Hugging Face에서 내려받습니다.
 
 수동 수집:
 
@@ -91,7 +92,7 @@ npm run collect
 | GET | `/api/bursts?date=YYYY-MM-DD&section=all&limit=20` | 급상승 점수가 2.5 이상인 키워드 |
 | GET | `/api/trends?days=7&section=all` | 일별 기사량, 성장률, 상위 키워드/토픽, 커버리지 |
 | GET | `/api/topics` | 최신 군집/토픽과 대표 기사 |
-| GET | `/todayQuestion` | 유튜브 인기 영상 태그(`youtubeTags`)와 나무위키 실시간 검색어(`namuTags`) |
+| GET | `/todayQuestion` | 유튜브·나무위키 단어 목록과 모델 대표 단어(`representativeWords`); `?grouped=1`로 기존 유사어 그룹(`keywordGroups`) 추가 |
 | POST | `/api/refresh` | 수동 수집. `REFRESH_TOKEN`이 설정된 경우 Bearer/x-refresh-token 필요 |
 
 `/api/news?category=yna`로 연합뉴스 최신기사를 조회할 수 있습니다. 이 피드는 매체 단위이며, 전체 키워드·트렌드·토픽 분석에 포함됩니다. 섹션별 분석에는 SBS 섹션 피드를 사용합니다.

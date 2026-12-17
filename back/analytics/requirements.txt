@@ -1,3 +1,5 @@
 kiwipiepy>=0.18
 numpy>=1.26
 scikit-learn>=1.4
+hdbscan>=0.8.40
+sentence-transformers>=3.0

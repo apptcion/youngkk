@@ -5,16 +5,17 @@ import namu from "../namu-hot.js";
 import youtube from "../youtube-hot.js";
 import { BACK_DIR } from "./config.mjs";
 
-const SCRIPT_PATH = path.join(BACK_DIR, "analytics", "today_question.py");
+const MODEL_SCRIPT_PATH = path.join(BACK_DIR, "fasttext", "model.py");
+const GROUPS_SCRIPT_PATH = path.join(BACK_DIR, "analytics", "today_question.py");
 const PYTHON_CANDIDATES = [
   path.join(BACK_DIR, ".venv", "Scripts", "python.exe"),
   path.join(BACK_DIR, ".venv", "bin", "python")
 ];
 
-function runPython(payload) {
+function runPython(payload, scriptPath = MODEL_SCRIPT_PATH) {
   const python = process.env.PYTHON || PYTHON_CANDIDATES.find(fs.existsSync) || "python";
   return new Promise((resolve, reject) => {
-    const child = spawn(python, [SCRIPT_PATH], { cwd: BACK_DIR, windowsHide: true });
+    const child = spawn(python, [scriptPath], { cwd: BACK_DIR, windowsHide: true });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
@@ -31,7 +32,9 @@ function runPython(payload) {
 
 export function createTodayQuestionHandler({
   getNamuRankings = namu.fetchNamuRankings,
-  getYoutubeRankings = youtube.getYoutubeRankings
+  getYoutubeRankings = youtube.getYoutubeRankings,
+  getRepresentativeWords = words => runPython({ words }),
+  getKeywordGroups = payload => runPython(payload, GROUPS_SCRIPT_PATH)
 } = {}) {
   return async (req, res) => {
     try {
@@ -39,9 +42,10 @@ export function createTodayQuestionHandler({
         getYoutubeRankings(),
         getNamuRankings()
       ]);
-      const response = { youtubeTags, namuTags };
+      const representativeWords = await getRepresentativeWords([...youtubeTags, ...namuTags]);
+      const response = { youtubeTags, namuTags, representativeWords };
       if (req.query?.grouped === "1") {
-        response.keywordGroups = await runPython({ youtubeTags, namuTags });
+        response.keywordGroups = await getKeywordGroups({ youtubeTags, namuTags });
       }
       res.json(response);
     } catch (error) {
