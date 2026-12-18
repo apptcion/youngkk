@@ -2,6 +2,8 @@ const path = require('node:path');
 
 require('dotenv').config({ path: path.join(__dirname, '.env'), quiet: true });
 
+const REQUEST_TIMEOUT_MS = 15000;
+
 async function getYoutubeRankings() {
     const API_KEY = process.env.YOUTUBE_API_KEY;
     if (!API_KEY) {
@@ -12,7 +14,10 @@ async function getYoutubeRankings() {
     url.search = new URLSearchParams({
         part: 'snippet', chart: 'mostPopular', regionCode: 'kr', maxResults: '10', key: API_KEY,
     });
-    const response = await fetch(url, { method: 'GET' });
+    const response = await fetch(url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
     if (!response.ok) {
         throw new Error(`YouTube API 응답 오류: HTTP ${response.status}`);
     }

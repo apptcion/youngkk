@@ -54,6 +54,36 @@ class RepresentativeWordsTest(unittest.TestCase):
 
         self.assertEqual(result, ["first"])
 
+    def test_worker_warmup_and_stdout_isolation(self) -> None:
+        import io
+        import json
+
+        def fake_get_model():
+            print("noisy library log to stdout")
+            return None, None
+
+        fake_stdin = io.StringIO(
+            '{"id": 1, "warmup": true}\n'
+            '{"id": 2, "words": ["only-one"]}\n'
+        )
+        fake_stdout = io.StringIO()
+        fake_stderr = io.StringIO()
+
+        with (
+            patch.object(MODEL, "_get_model", side_effect=fake_get_model),
+            patch.object(sys, "stdin", fake_stdin),
+            patch.object(sys, "stdout", fake_stdout),
+            patch.object(sys, "stderr", fake_stderr),
+        ):
+            MODEL.serve()
+
+        lines = [json.loads(line) for line in fake_stdout.getvalue().splitlines() if line.strip()]
+        self.assertEqual(lines, [
+            {"id": 1, "result": []},
+            {"id": 2, "result": []},
+        ])
+        self.assertIn("noisy library log to stdout", fake_stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

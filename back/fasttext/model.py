@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import traceback
 import unicodedata
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 MODEL_NAME = "BM-K/KoSimCSE-roberta-multitask"
 _model = None
@@ -15,6 +19,9 @@ _tokenizer = None
 def _get_model():
     global _model, _tokenizer
     if _model is None:
+        import hdbscan  # noqa: F401 - preload during warmup
+        import numpy  # noqa: F401 - preload during warmup
+        import torch  # noqa: F401 - preload during warmup
         from transformers import AutoModel, AutoTokenizer
 
         try:
@@ -108,15 +115,19 @@ def extract_representative_words(words: list[str]) -> list[str]:
     return cluster_words(words)["representativeWords"]
 
 
-def _write_worker_response(request: dict) -> None:
+def _write_worker_response(request: dict, output_stream) -> None:
     request_id = request.get("id")
     try:
-        result = extract_representative_words(request.get("words"))
-        response = {"id": request_id, "result": result}
+        if request.get("warmup"):
+            _get_model()
+            response = {"id": request_id, "result": []}
+        else:
+            result = extract_representative_words(request.get("words"))
+            response = {"id": request_id, "result": result}
     except Exception as error:  # Keep the worker alive for the next request.
         traceback.print_exc(file=sys.stderr)
         response = {"id": request_id, "error": f"{type(error).__name__}: {error}"}
-    print(json.dumps(response, ensure_ascii=False), flush=True)
+    print(json.dumps(response, ensure_ascii=False), file=output_stream, flush=True)
 
 
 def serve() -> None:
@@ -126,24 +137,39 @@ def serve() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
+    # Keep protocol output isolated so third-party library logs cannot corrupt JSON lines.
+    protocol_out = sys.stdout
+    sys.stdout = sys.stderr
+
     first_line = sys.stdin.readline()
+    while first_line and not first_line.strip():
+        first_line = sys.stdin.readline()
     if not first_line:
         return
     first_request = json.loads(first_line)
     if "id" not in first_request:
-        print(json.dumps(
-            extract_representative_words(first_request.get("words")),
-            ensure_ascii=False,
-        ))
+        print(
+            json.dumps(
+                extract_representative_words(first_request.get("words")),
+                ensure_ascii=False,
+            ),
+            file=protocol_out,
+            flush=True,
+        )
         return
 
-    _write_worker_response(first_request)
-    for line in sys.stdin:
+    _write_worker_response(first_request, protocol_out)
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        if not line.strip():
+            continue
         try:
-            _write_worker_response(json.loads(line))
+            _write_worker_response(json.loads(line), protocol_out)
         except Exception as error:
             traceback.print_exc(file=sys.stderr)
-            print(json.dumps({"id": None, "error": str(error)}), flush=True)
+            print(json.dumps({"id": None, "error": str(error)}), file=protocol_out, flush=True)
 
 
 if __name__ == "__main__":

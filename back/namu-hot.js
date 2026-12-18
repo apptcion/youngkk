@@ -28,16 +28,17 @@ function requestWithBrowserHeaders(url, extraHeaders) {
         let settled = false;
         let timer;
 
-        function finish(callback, value) {
+        function finish(callback, value, forceDestroy = false) {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            client.close();
+            if (forceDestroy) client.destroy();
+            else client.close();
             callback(value);
         }
 
         timer = setTimeout(() => {
-            finish(reject, new Error(`실검 요청 시간 초과: ${url}`));
+            finish(reject, new Error(`실검 요청 시간 초과: ${url}`), true);
         }, REQUEST_TIMEOUT_MS);
         client.on('error', error => finish(reject, error));
 

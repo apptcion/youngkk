@@ -12,16 +12,44 @@ const PYTHON_CANDIDATES = [
   path.join(BACK_DIR, ".venv", "bin", "python")
 ];
 
+const PYTHON_TIMEOUT_MS = Number(process.env.MODEL_TIMEOUT_MS) || 60_000;
+
 function runPython(payload, scriptPath = MODEL_SCRIPT_PATH) {
   const python = process.env.PYTHON || PYTHON_CANDIDATES.find(fs.existsSync) || "python";
   return new Promise((resolve, reject) => {
-    const child = spawn(python, [scriptPath], { cwd: BACK_DIR, windowsHide: true });
+    const child = spawn(python, [scriptPath], {
+      cwd: BACK_DIR,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONUNBUFFERED: "1",
+        PYTHONUTF8: "1",
+        HF_HUB_DISABLE_SYMLINKS_WARNING: "1"
+      }
+    });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(new Error(`Python script timed out after ${PYTHON_TIMEOUT_MS}ms`));
+    }, PYTHON_TIMEOUT_MS);
+    timer.unref();
+
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
-    child.once("error", reject);
+    child.once("error", error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
     child.once("close", code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code !== 0) return reject(new Error(stderr.trim() || `Python exited with code ${code}`));
       try { resolve(JSON.parse(stdout)); }
       catch (error) { reject(new Error(`Python returned invalid JSON: ${error.message}`)); }

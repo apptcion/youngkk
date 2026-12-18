@@ -8,76 +8,140 @@ import { refreshNews } from "./src/collector.mjs";
 import { BACK_DIR, PORT, REFRESH_INTERVAL_MS, REFRESH_INTERVAL_MINUTES } from "./src/config.mjs";
 
 type ModelReply = { id: number; result?: string[]; error?: string };
+type PendingRequest = {
+  resolve: (value: string[]) => void;
+  reject: (reason: Error) => void;
+  timer: NodeJS.Timeout;
+};
+
+const MODEL_TIMEOUT_MS = Number(process.env.MODEL_TIMEOUT_MS) || 60_000;
 
 class KeywordModelWorker {
-  child;
+  child!: ReturnType<typeof spawn>;
   nextId = 1;
-  pending = new Map();
-  failure: Error | null = null;
+  pending = new Map<number, PendingRequest>();
   stderr = "";
+  closed = false;
+  ready = false;
 
   constructor() {
+    this.startWorker();
+  }
+
+  private startWorker() {
     const python = process.env.PYTHON || [
       path.join(BACK_DIR, ".venv", "Scripts", "python.exe"),
       path.join(BACK_DIR, ".venv", "bin", "python")
     ].find(fs.existsSync) || "python";
     const scriptPath = path.join(BACK_DIR, "fasttext", "model.py");
-    this.child = spawn(python, [scriptPath], { cwd: BACK_DIR, windowsHide: true });
+    this.stderr = "";
+    this.ready = false;
+    const child = spawn(python, [scriptPath], {
+      cwd: BACK_DIR,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONUNBUFFERED: "1",
+        PYTHONUTF8: "1",
+        HF_HUB_DISABLE_SYMLINKS_WARNING: "1"
+      }
+    });
+    this.child = child;
 
-    const lines = createInterface({ input: this.child.stdout });
+    const lines = createInterface({ input: child.stdout });
     lines.on("line", (line) => {
+      if (this.child !== child || !line.trim()) return;
       let message: ModelReply;
       try {
         message = JSON.parse(line) as ModelReply;
       } catch {
-        this.fail(new Error(`Python model returned invalid JSON: ${line.slice(0, 200)}`));
+        this.handleFailure(child, new Error(`Python model returned invalid JSON: ${line.slice(0, 200)}`));
         return;
       }
       const pending = this.pending.get(message.id);
       if (!pending) return;
+      clearTimeout(pending.timer);
       this.pending.delete(message.id);
       if (message.error) pending.reject(new Error(message.error));
       else if (message.result) pending.resolve(message.result);
       else pending.reject(new Error("Python model returned an empty result"));
     });
 
-    this.child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      if (this.child !== child) return;
       this.stderr = `${this.stderr}${chunk}`.slice(-4000);
     });
-    this.child.once("error", (error) => this.fail(error));
-    this.child.once("exit", (code, signal) => {
+    child.once("error", (error) => this.handleFailure(child, error));
+    child.once("exit", (code, signal) => {
       const details = this.stderr.trim();
-      this.fail(new Error(details || `Python model worker exited (${code ?? signal})`));
+      this.handleFailure(child, new Error(details || `Python model worker exited (${code ?? signal})`));
     });
+
+    void this.warmup();
   }
 
-  representativeWords(words: string[]): Promise<string[]> {
-    if (this.failure) return Promise.reject(this.failure);
+  private sendRequest(payload: Record<string, unknown>, timeoutMs: number): Promise<string[]> {
+    if (this.closed) {
+      return Promise.reject(new Error("Python model worker is closed"));
+    }
+    if (this.child.exitCode !== null || this.child.signalCode !== null || this.child.stdin.destroyed) {
+      this.startWorker();
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        reject(new Error(`Python model request timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref();
+
+      this.pending.set(id, { resolve, reject, timer });
       try {
-        this.child.stdin.write(`${JSON.stringify({ id, words })}\n`, (error) => {
+        this.child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`, (error) => {
           if (error) {
+            clearTimeout(timer);
             this.pending.delete(id);
             reject(error);
           }
         });
       } catch (error) {
+        clearTimeout(timer);
         this.pending.delete(id);
-        reject(error);
+        reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
   }
 
-  fail(error: Error) {
-    if (this.failure) return;
-    this.failure = error;
-    for (const pending of this.pending.values()) pending.reject(error);
+  warmup(): Promise<void> {
+    const startedAt = Date.now();
+    return this.sendRequest({ warmup: true }, Math.max(MODEL_TIMEOUT_MS, 180_000))
+      .then(() => {
+        this.ready = true;
+        console.log(`Keyword model ready (${Date.now() - startedAt}ms)`);
+      })
+      .catch((error) => {
+        if (!this.closed) {
+          console.error("Keyword model warmup failed:", error instanceof Error ? error.message : error);
+        }
+      });
+  }
+
+  representativeWords(words: string[]): Promise<string[]> {
+    return this.sendRequest({ words }, MODEL_TIMEOUT_MS);
+  }
+
+  private handleFailure(child: ReturnType<typeof spawn>, error: Error) {
+    if (this.child !== child) return;
+    this.ready = false;
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
     this.pending.clear();
   }
 
   async close() {
+    this.closed = true;
     if (this.child.exitCode !== null || this.child.signalCode !== null) return;
     if (this.child.stdin.destroyed) return;
     this.child.stdin.end();
